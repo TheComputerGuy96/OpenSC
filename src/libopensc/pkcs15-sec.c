@@ -713,6 +713,9 @@ int sc_pkcs15_compute_signature(struct sc_pkcs15_card *p15card,
 			}
 			flags &= ~SC_ALGORITHM_RSA_HASH_NONE;
 			flags |= algo;
+
+			sc_log(ctx, "tmp_len %ld", tmplen);
+
 			inlen = tmplen;
 		}
 	}
@@ -747,6 +750,9 @@ int sc_pkcs15_compute_signature(struct sc_pkcs15_card *p15card,
 		r = sc_pkcs1_encode(ctx, pad_flags, tmp, inlen, tmp, &tmplen,
 		    prkey->modulus_length, pMechanism);
 		LOG_TEST_GOTO_ERR(ctx, r, "Unable to add padding");
+
+		sc_log(ctx, "tmp_len 2 %ld", tmplen);
+
 		inlen = tmplen;
 	}
 	else if ( senv.algorithm == SC_ALGORITHM_RSA &&
@@ -760,6 +766,9 @@ int sc_pkcs15_compute_signature(struct sc_pkcs15_card *p15card,
 			memmove(tmp+modlen-inlen, tmp, inlen);
 			memset(tmp, 0, modlen-inlen);
 		}
+
+		sc_log(ctx, "modlen %ld", modlen);
+
 		inlen = modlen;
 	}
 	/* PKCS#11 MECHANISMS V2.30: 6.3.1 EC Signatures
@@ -770,7 +779,10 @@ int sc_pkcs15_compute_signature(struct sc_pkcs15_card *p15card,
 	 */
 	else if (senv.algorithm == SC_ALGORITHM_EC &&
 			(senv.algorithm_flags & SC_ALGORITHM_ECDSA_HASHES) == 0) {
-		inlen = MIN(inlen, (prkey->field_length+7)/8);
+		sc_log(ctx, "field_length bytes %ld, field_length bits %ld", (prkey->field_length+7)/8, prkey->field_length);
+
+      /* XXX: Needed to make QES work on the Lithuanian MaskTech card for some reason */
+		inlen = (prkey->field_length == 0) ? inlen : MIN(inlen, (prkey->field_length+7)/8);
 	}
 
 

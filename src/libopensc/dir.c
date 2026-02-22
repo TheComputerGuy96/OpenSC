@@ -191,8 +191,10 @@ int sc_enum_apps(sc_card_t *card)
 		u8 *buf = NULL, *p;
 		size_t bufsize;
 
-		if (file_size == 0)
+		if (file_size == 0) {
+			sc_log(ctx, "Empty EF.DIR file");
 			LOG_FUNC_RETURN(ctx, 0);
+		}
 		if (file_size > MAX_FILE_SIZE)
 			LOG_FUNC_RETURN(ctx, SC_ERROR_INVALID_DATA);
 
@@ -212,8 +214,10 @@ int sc_enum_apps(sc_card_t *card)
 				break;
 			}
 			r = parse_dir_record(card, &p, &bufsize, -1);
-			if (r)
+			if (r) {
+				sc_log(ctx, "parse_dir_record() non-zero value");
 				break;
+			}
 		}
 		if (buf)
 			free(buf);
@@ -228,8 +232,10 @@ int sc_enum_apps(sc_card_t *card)
 		 * to avoid endless loop because of some incomplete cards/drivers */
 		for (rec_nr = 1; rec_nr < 16; rec_nr++) {
 			r = sc_read_record(card, rec_nr, 0, buf, sizeof(buf), SC_RECORD_BY_REC_NR);
-			if (r == SC_ERROR_RECORD_NOT_FOUND)
+			if (r == SC_ERROR_RECORD_NOT_FOUND) {
+				sc_log(ctx, "End at record %d", rec_nr);
 				break;
+			}
 			LOG_TEST_RET(ctx, r, "read_record() failed");
 
 			if (card->app_count == SC_MAX_CARD_APPS) {
@@ -261,6 +267,8 @@ int sc_enum_apps(sc_card_t *card)
 			idx++;
 		}
 	}
+
+	sc_log(ctx, "App count %d", card->app_count);
 
 	LOG_FUNC_RETURN(ctx, SC_SUCCESS);
 }

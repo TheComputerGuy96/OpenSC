@@ -33,9 +33,29 @@
 #include <stdlib.h>
 
 
+struct edo_drv_data {
+	unsigned char *ef_cardaccess;
+	size_t ef_cardaccess_length;
+};
+
+
+static struct edo_drv_data* edo_drv_data_create(void)
+{
+	struct edo_drv_data *drv_data = calloc(1, sizeof *drv_data);
+	return drv_data;
+}
+
+
+static void edo_drv_data_free(struct edo_drv_data* drv_data)
+{
+	if (drv_data) {
+		free(drv_data->ef_cardaccess);
+		free(drv_data);
+	}
+}
+
+
 static struct sc_card_operations edo_ops;
-
-
 static struct sc_card_driver edo_drv = {
 	"Polish eID card (e-dowód, eDO)",
 	"edo",
@@ -46,6 +66,7 @@ static struct sc_card_driver edo_drv = {
 
 static const struct sc_atr_table edo_atrs[] = {
 	{ "3b:84:80:01:47:43:50:43:12", NULL, NULL, SC_CARD_TYPE_EDO, 0, NULL },
+	{ "3b:9d:18:81:31:fc:35:80:31:c0:69:4d:54:43:4f:53:73:02:06:04:d1", NULL, NULL, SC_CARD_TYPE_EDO, 0, NULL },
 	{ NULL, NULL, NULL, 0, 0, NULL }
 };
 
@@ -100,6 +121,30 @@ static int edo_get_can(sc_card_t* card, struct establish_pace_channel_input* pac
 }
 
 
+static void edo_cache_or_free(sc_card_t* card, unsigned char** ef_cardaccess, size_t* ef_cardaccess_length)
+{
+	struct edo_drv_data *drv_data;
+
+	if (card && card->drv_data) {
+		drv_data = card->drv_data;
+
+		if (ef_cardaccess && ef_cardaccess_length
+				&& *ef_cardaccess && *ef_cardaccess_length) {
+			drv_data->ef_cardaccess = *ef_cardaccess;
+			drv_data->ef_cardaccess_length = *ef_cardaccess_length;
+			*ef_cardaccess = NULL;
+			*ef_cardaccess_length = 0;
+		}
+	} else {
+		if (ef_cardaccess && ef_cardaccess_length) {
+			free(*ef_cardaccess);
+			*ef_cardaccess = NULL;
+			*ef_cardaccess_length = 0;
+		}
+	}
+}
+
+
 static int edo_unlock(sc_card_t* card) {
 	SC_FUNC_CALLED(card->ctx, SC_LOG_DEBUG_VERBOSE);
 
@@ -119,156 +164,50 @@ static int edo_unlock(sc_card_t* card) {
 		LOG_FUNC_RETURN(card->ctx, SC_ERROR_UNKNOWN);
 	}
 
+	edo_cache_or_free(card, &pace_output.ef_cardaccess, &pace_output.ef_cardaccess_length);
+
 	LOG_FUNC_RETURN(card->ctx, SC_SUCCESS);
 }
 
 
-struct edo_buff {
-	u8 val[SC_MAX_APDU_RESP_SIZE];
-	size_t len;
-};
+static int edo_set_security_env(struct sc_card *card,
+		const struct sc_security_env *env, int se_num)
+{
+	int r;
+	struct sc_card_driver *iso_drv;
+	struct sc_security_env fixed_env;
 
+	iso_drv = sc_get_iso7816_driver();
 
-static int edo_select_mf(struct sc_card* card, struct edo_buff* buff) {
-	LOG_FUNC_CALLED(card->ctx);
-	struct sc_apdu apdu;
-	sc_format_apdu_ex(&apdu, 00, 0xA4, 0x00, 0x00, NULL, 0, buff->val, sizeof buff->val);
-	LOG_TEST_RET(card->ctx, sc_transmit_apdu(card, &apdu), "APDU transmit failed");
-	LOG_TEST_RET(card->ctx, sc_check_sw(card, apdu.sw1, apdu.sw2), "SW check failed");
-	buff->len = apdu.resplen;
-	LOG_FUNC_RETURN(card->ctx, SC_SUCCESS);
-}
+	if (!env || !iso_drv || !iso_drv->ops || !iso_drv->ops->set_security_env) {
+		r = SC_ERROR_INTERNAL;
+	} else {
+		sc_log(card->ctx, "Env flags %ld", env->flags);
 
+		memcpy(&fixed_env, env, sizeof fixed_env);
+		if (env->operation == SC_SEC_OPERATION_SIGN) {
+			/* The pkcs#15 layer assumes that the field_size of the private key
+			 * object is correctly initialized and wants to include it as
+			 * algorithm reference. We disable it here */
+			fixed_env.flags &= ~SC_SEC_ENV_ALG_REF_PRESENT;
 
-static int edo_select_df(struct sc_card* card, const u8 path[2], struct edo_buff* buff) {
-	LOG_FUNC_CALLED(card->ctx);
-	struct sc_apdu apdu;
-	sc_format_apdu_ex(&apdu, 00, 0xA4, 0x01, 0x04, path, 2, buff->val, sizeof buff->val);
-	LOG_TEST_RET(card->ctx, sc_transmit_apdu(card, &apdu), "APDU transmit failed");
-	LOG_TEST_RET(card->ctx, sc_check_sw(card, apdu.sw1, apdu.sw2), "SW check failed");
-	buff->len = apdu.resplen;
-	LOG_FUNC_RETURN(card->ctx, SC_SUCCESS);
-}
-
-
-static int edo_select_ef(struct sc_card* card, const u8 path[2], struct edo_buff* buff) {
-	LOG_FUNC_CALLED(card->ctx);
-	struct sc_apdu apdu;
-	sc_format_apdu_ex(&apdu, 00, 0xA4, 0x02, 0x04, path, 2, buff->val, sizeof buff->val);
-	LOG_TEST_RET(card->ctx, sc_transmit_apdu(card, &apdu), "APDU transmit failed");
-	LOG_TEST_RET(card->ctx, sc_check_sw(card, apdu.sw1, apdu.sw2), "SW check failed");
-	buff->len = apdu.resplen;
-	LOG_FUNC_RETURN(card->ctx, SC_SUCCESS);
-}
-
-
-static int edo_select_name(struct sc_card* card, const u8* name, size_t namelen, struct edo_buff* buff) {
-	LOG_FUNC_CALLED(card->ctx);
-	struct sc_apdu apdu;
-	sc_format_apdu_ex(&apdu, 00, 0xA4, 0x04, 0x00, name, namelen, buff->val, sizeof buff->val);
-	LOG_TEST_RET(card->ctx, sc_transmit_apdu(card, &apdu), "APDU transmit failed");
-	LOG_TEST_RET(card->ctx, sc_check_sw(card, apdu.sw1, apdu.sw2), "SW check failed");
-	buff->len = apdu.resplen;
-	LOG_FUNC_RETURN(card->ctx, SC_SUCCESS);
-}
-
-
-static int edo_select_path(struct sc_card* card, const u8* path, size_t pathlen, struct edo_buff* buff) {
-	LOG_FUNC_CALLED(card->ctx);
-	while (pathlen >= 2) {
-		if (path[0] == 0x3F && path[1]  == 0x00)
-			LOG_TEST_RET(card->ctx, edo_select_mf(card, buff), "MF select failed");
-		else if (path[0] == 0xDF)
-			LOG_TEST_RET(card->ctx, edo_select_df(card, path, buff), "DF select failed");
-		else if (pathlen == 2)
-			LOG_TEST_RET(card->ctx, edo_select_ef(card, path, buff), "EF select failed");
-		else
-			LOG_FUNC_RETURN(card->ctx, SC_ERROR_INVALID_ARGUMENTS);
-
-		path += 2;
-		pathlen -= 2;
-	}
-	if (pathlen)
-		LOG_FUNC_RETURN(card->ctx, SC_ERROR_INCORRECT_PARAMETERS);
-	LOG_FUNC_RETURN(card->ctx, SC_SUCCESS);
-}
-
-
-/*! Selects file specified by given path.
- *
- * Card does not support selecting file at once, that's why it have to be done in following way:
- * 1. Select AID if provided,
- * 2. Select MF if provided,
- * 3. Select DF until provided,
- * 4. Select EF if provided.
- */
-static int edo_select_file(struct sc_card* card, const struct sc_path* in_path, struct sc_file** file_out) {
-	LOG_FUNC_CALLED(card->ctx);
-	struct edo_buff buff;
-
-	switch (in_path->type) {
-		case SC_PATH_TYPE_PATH:
-		case SC_PATH_TYPE_FILE_ID:
-			if (in_path->aid.len)
-				LOG_TEST_RET(card->ctx, edo_select_name(card, in_path->aid.value, in_path->aid.len, &buff), "Select AID failed");
-			if (in_path->len)
-				LOG_TEST_RET(card->ctx, edo_select_path(card, in_path->value, in_path->len, &buff), "Select path failed");
-			break;
-		case SC_PATH_TYPE_DF_NAME:
-			LOG_TEST_RET(card->ctx, edo_select_name(card, in_path->value, in_path->len, &buff), "Select AID failed");
-			break;
-		default:
-			LOG_FUNC_RETURN(card->ctx, SC_ERROR_NOT_SUPPORTED);
+			/* XXX: The Lithuanian card doesn't seem to like file references */
+			fixed_env.flags &= ~SC_SEC_ENV_FILE_REF_PRESENT;
+		}
+		r = iso_drv->ops->set_security_env(card, &fixed_env, se_num);
 	}
 
-	if (file_out) {
-		if (buff.len < 2)
-			LOG_FUNC_RETURN(card->ctx, SC_ERROR_UNKNOWN_DATA_RECEIVED);
-		if (!(*file_out = sc_file_new()))
-			LOG_FUNC_RETURN(card->ctx, SC_ERROR_OUT_OF_MEMORY);
-		(*file_out)->path = *in_path;
-		LOG_TEST_RET(card->ctx, card->ops->process_fci(card, *file_out, buff.val, buff.len), "Process FCI failed");
-	}
-
-	LOG_FUNC_RETURN(card->ctx, SC_SUCCESS);
+	return r;
 }
 
 
-/*! Computes ECDSA signature.
- *
- * If ECDSA was used, the ASN.1 sequence of integers R,S returned by the
- * card needs to be converted to the raw concatenation of R,S for PKCS#11.
- */
-static int edo_compute_signature(struct sc_card* card, const u8* data, size_t datalen, u8* out, size_t outlen) {
-	LOG_FUNC_CALLED(card->ctx);
-	u8 sig[SC_MAX_APDU_RESP_SIZE];
-	LOG_TEST_RET(card->ctx, sc_get_iso7816_driver()->ops->compute_signature(card, data, datalen, sig, sizeof sig), "Internal signature failed");
-	LOG_TEST_RET(card->ctx, sc_asn1_sig_value_sequence_to_rs(card->ctx, sig, sizeof sig, out, outlen), "ASN.1 conversion failed");
-	LOG_FUNC_RETURN(card->ctx, SC_SUCCESS);
-}
+static int edo_finish(sc_card_t* card)
+{
+	sc_sm_stop(card);
+	edo_drv_data_free(card->drv_data);
+	card->drv_data = NULL;
 
-
-/*! Sets security environment
- *
- * Card expects key file to be selected first, followed by the
- * set security env packet with: 0x80, 0x01, 0xcc, 0x84, 0x01, 0x80|x,
- * where x is the key reference byte.
- */
-static int edo_set_security_env(struct sc_card* card, const struct sc_security_env* env, int se_num) {
-	LOG_FUNC_CALLED(card->ctx);
-	struct sc_apdu apdu;
-
-	if (env->algorithm == SC_ALGORITHM_EC && env->operation == SC_SEC_OPERATION_SIGN && env->flags & SC_SEC_ENV_KEY_REF_PRESENT) {
-		u8 payload[] = {0x80, 0x01, 0xcc, 0x84, 0x01, 0x80 | env->key_ref[0]};
-		sc_format_apdu_ex(&apdu, 0x00, 0x22, 0x41, 0xB6, payload, sizeof payload, NULL, 0);
-	} else
-		LOG_FUNC_RETURN(card->ctx, SC_ERROR_NOT_SUPPORTED);
-
-	LOG_TEST_RET(card->ctx, sc_select_file(card, &env->file_ref, NULL), "SELECT file failed");
-	LOG_TEST_RET(card->ctx, sc_transmit_apdu(card, &apdu), "APDU transmit failed");
-	LOG_TEST_RET(card->ctx, sc_check_sw(card, apdu.sw1, apdu.sw2), "SW check failed");
-
-	LOG_FUNC_RETURN(card->ctx, SC_SUCCESS);
+	return SC_SUCCESS;
 }
 
 
@@ -279,6 +218,8 @@ static int edo_set_security_env(struct sc_card* card, const struct sc_security_e
  * PACE channel have to be established.
  */
 static int edo_init(sc_card_t* card) {
+	int flags = SC_ALGORITHM_ECDSA_RAW | SC_ALGORITHM_ECDSA_HASH_NONE;
+
 	SC_FUNC_CALLED(card->ctx, SC_LOG_DEBUG_VERBOSE);
 
 	memset(&card->sm_ctx, 0, sizeof card->sm_ctx);
@@ -289,9 +230,19 @@ static int edo_init(sc_card_t* card) {
 	for (size_t i = 0; i < sizeof edo_curves / sizeof * edo_curves; ++i) {
 		LOG_TEST_RET(card->ctx, _sc_card_add_ec_alg(
 			card, edo_curves[i].len,
-			SC_ALGORITHM_ECDSA_RAW | SC_ALGORITHM_ECDSA_HASH_NONE,
-			0, &edo_curves[i].oid
+			flags, 0, &edo_curves[i].oid
 		), "Add EC alg failed");
+	}
+
+	/* nPA (and thus the Lithuanian card) does not encode the proprietary fieldSize in PrivateECKeyAttributes,
+	 * which leaves it at 0 for OpenSC, so we need to add 0x00 as supported
+	 * field_length */
+	LOG_TEST_RET(card->ctx, _sc_card_add_ec_alg(card, 0, flags, 0, &edo_curves[0].oid), "Add special EC alg failed");
+
+	card->drv_data = edo_drv_data_create();
+	if (!card->drv_data) {
+		edo_finish(card);
+		LOG_FUNC_RETURN(card->ctx, SC_ERROR_OUT_OF_MEMORY);
 	}
 
 	LOG_TEST_RET(card->ctx, sc_enum_apps(card), "Enumerate apps failed");
@@ -299,6 +250,261 @@ static int edo_init(sc_card_t* card) {
 	LOG_TEST_RET(card->ctx, edo_unlock(card), "Unlock card failed");
 
 	LOG_FUNC_RETURN(card->ctx, SC_SUCCESS);
+}
+
+
+static void edo_get_cached_pace_params(sc_card_t* card, struct establish_pace_channel_output* pace_output)
+{
+	struct edo_drv_data *drv_data;
+
+	if (card->drv_data) {
+		drv_data = card->drv_data;
+
+		if (pace_output) {
+			pace_output->ef_cardaccess = drv_data->ef_cardaccess;
+			pace_output->ef_cardaccess_length = drv_data->ef_cardaccess_length;
+		}
+	}
+}
+
+
+/* XXX: Effectively a copy of npa_pace_verify() function */
+static int edo_pace_verify(struct sc_card *card, unsigned char pin_reference, struct sc_pin_cmd_pin *pin, int *tries_left)
+{
+	int r, sm_transmit = 0;
+	struct establish_pace_channel_input pace_input;
+	struct establish_pace_channel_output pace_output;
+
+	memset(&pace_input, 0, sizeof pace_input);
+	memset(&pace_output, 0, sizeof pace_output);
+	pace_input.pin_id = pin_reference;
+	if (pin) {
+		pace_input.pin = pin->data;
+		pace_input.pin_length = pin->len;
+	}
+	edo_get_cached_pace_params(card, &pace_output);
+
+	/* XXX: PIN verification doesn't work inside a PACE channel with the Lithuanian card */
+	if (card->sm_ctx.sm_mode == SM_MODE_TRANSMIT)
+	{
+		sm_transmit = 1;
+		card->sm_ctx.sm_mode = 0;
+	}
+
+	r = perform_pace(card, pace_input, &pace_output, EAC_TR_VERSION_2_02);
+
+	sc_log(card->ctx, "perform_pace() ret %d", r);
+
+	if (tries_left) {
+		if (pace_output.mse_set_at_sw1 == 0x63
+				&& (pace_output.mse_set_at_sw2 & 0xc0) == 0xc0) {
+			*tries_left = pace_output.mse_set_at_sw2 & 0x0f;
+		} else {
+			*tries_left = -1;
+		}
+	}
+
+	/* resume the PIN if needed */
+	if (pin_reference == PACE_PIN_ID_PIN
+			&& r != SC_SUCCESS
+			&& pace_output.mse_set_at_sw1 == 0x63
+			&& (pace_output.mse_set_at_sw2 & 0xc0) == 0xc0
+			&& (pace_output.mse_set_at_sw2 & 0x0f) <= EAC_UC_PIN_SUSPENDED) {
+		/* TODO ask for user consent when automatically resuming the PIN */
+		sc_log(card->ctx, "%s is suspended. Will try to resume it with %s.\n",
+				eac_secret_name(pin_reference), eac_secret_name(PACE_PIN_ID_CAN));
+
+		pace_input.pin_id = PACE_PIN_ID_CAN;
+		pace_input.pin = NULL;
+		pace_input.pin_length = 0;
+
+		r = perform_pace(card, pace_input, &pace_output, EAC_TR_VERSION_2_02);
+
+		if (r == SC_SUCCESS) {
+			pace_input.pin_id = pin_reference;
+			if (pin) {
+				pace_input.pin = pin->data;
+				pace_input.pin_length = pin->len;
+			}
+
+			r = perform_pace(card, pace_input, &pace_output, EAC_TR_VERSION_2_02);
+
+			sc_log(card->ctx, "perform_pace() 2 ret %d", r);
+
+			if (r == SC_SUCCESS) {
+				sc_log(card->ctx, "%s resumed.\n", eac_secret_name(pin_reference));
+				if (tries_left) {
+					*tries_left = EAC_MAX_PIN_TRIES;
+				}
+			} else {
+				if (tries_left) {
+					if (pace_output.mse_set_at_sw1 == 0x63
+							&& (pace_output.mse_set_at_sw2 & 0xc0) == 0xc0) {
+						*tries_left = pace_output.mse_set_at_sw2 & 0x0f;
+					} else {
+						*tries_left = -1;
+					}
+				}
+			}
+		}
+	}
+
+	if (sm_transmit)
+		card->sm_ctx.sm_mode = SM_MODE_TRANSMIT;
+
+	if (pin_reference == PACE_PIN_ID_PIN && tries_left) {
+	   if (*tries_left == 0) {
+		   sc_log(card->ctx, "%s is suspended and must be resumed.\n",
+				   eac_secret_name(pin_reference));
+	   } else if (*tries_left == 1) {
+		   sc_log(card->ctx, "%s is blocked and must be unblocked.\n",
+				   eac_secret_name(pin_reference));
+	   }
+	}
+
+	free(pace_output.recent_car);
+	free(pace_output.previous_car);
+	free(pace_output.id_icc);
+	free(pace_output.id_pcd);
+
+	return r;
+}
+
+
+/* XXX: Effectively a copy of npa_pin_cmd_get_info() function */
+static int edo_pin_cmd_get_info(struct sc_card *card,
+		struct sc_pin_cmd_data *data, int *tries_left)
+{
+	int r;
+	u8 pin_reference;
+
+	if (!data || data->pin_type != SC_AC_CHV || !tries_left) {
+		sc_log(card->ctx, "Data %p, PIN type %d, tries left %p", data, data ? data->pin_type : 0, tries_left);
+
+		r = SC_ERROR_INVALID_ARGUMENTS;
+		goto err;
+	}
+
+	pin_reference = data->pin_reference;
+	switch (data->pin_reference) {
+		case PACE_PIN_ID_CAN:
+		case PACE_PIN_ID_MRZ:
+			/* usually unlimited number of retries */
+			*tries_left = -1;
+			data->pin1.max_tries = -1;
+			data->pin1.tries_left = -1;
+			r = SC_SUCCESS;
+			break;
+
+		case PACE_PIN_ID_PUK:
+			/* usually 10 tries */
+			*tries_left = 10;
+			data->pin1.max_tries = 10;
+			r = eac_pace_get_tries_left(card,
+					pin_reference, tries_left);
+			data->pin1.tries_left = *tries_left;
+			break;
+
+		case PACE_PIN_ID_PIN:
+			/* usually 3 tries */
+			*tries_left = 3;
+			data->pin1.max_tries = 3;
+			r = eac_pace_get_tries_left(card,
+					pin_reference, tries_left);
+			data->pin1.tries_left = *tries_left;
+			break;
+
+		default:
+			r = SC_ERROR_OBJECT_NOT_FOUND;
+			goto err;
+	}
+
+err:
+	return r;
+}
+
+
+/* XXX: Effectively a copy of npa_standard_pin_cmd() function */
+static int edo_standard_pin_cmd(struct sc_card *card,
+		struct sc_pin_cmd_data *data, int *tries_left)
+{
+	int r;
+	struct sc_card_driver *iso_drv;
+
+	iso_drv = sc_get_iso7816_driver();
+
+	if (!iso_drv || !iso_drv->ops || !iso_drv->ops->pin_cmd) {
+		r = SC_ERROR_INTERNAL;
+	} else {
+		r = iso_drv->ops->pin_cmd(card, data, tries_left);
+	}
+
+	return r;
+}
+
+
+/* XXX: Effectively a copy of npa_pin_cmd() function */
+static int edo_pin_cmd(struct sc_card *card,
+		struct sc_pin_cmd_data *data, int *tries_left)
+{
+	int r;
+
+	if (!data) {
+		r = SC_ERROR_INVALID_ARGUMENTS;
+		goto err;
+	}
+
+	sc_log(card->ctx, "cmd %d", data->cmd);
+
+	if (data->pin_type != SC_AC_CHV) {
+		sc_log(card->ctx, "PIN type %d", data->pin_type);
+		r = SC_ERROR_NOT_SUPPORTED;
+		goto err;
+	}
+
+	switch (data->cmd) {
+		case SC_PIN_CMD_GET_INFO:
+			r = edo_pin_cmd_get_info(card, data, tries_left);
+			if (r != SC_SUCCESS)
+				goto err;
+			break;
+
+		case SC_PIN_CMD_VERIFY:
+			switch (data->pin_reference) {
+				case PACE_PIN_ID_CAN:
+				case PACE_PIN_ID_PUK:
+				case PACE_PIN_ID_MRZ:
+				case PACE_PIN_ID_PIN:
+					r = edo_pace_verify(card, data->pin_reference,
+							&(data->pin1), tries_left);
+					if (r != SC_SUCCESS)
+						goto err;
+					break;
+
+				default:
+					/* assuming QES PIN */
+
+					/* We assume that the eSign application has already been
+					 * unlocked, see npa_init().
+					 *
+					 * Now, verify the QES PIN. */
+					r = edo_standard_pin_cmd(card, data, tries_left);
+					if (r != SC_SUCCESS)
+						goto err;
+					break;
+			}
+			break;
+
+		default:
+			sc_log(card->ctx, "PIN command %d not supported", data->cmd);
+			r = SC_ERROR_NOT_SUPPORTED;
+			goto err;
+			break;
+
+	}
+
+err:
+	LOG_FUNC_RETURN(card->ctx, r);
 }
 
 
@@ -312,9 +518,9 @@ struct sc_card_driver* sc_get_edo_driver(void) {
 	edo_ops = *sc_get_iso7816_driver()->ops;
 	edo_ops.match_card = edo_match_card;
 	edo_ops.init = edo_init;
-	edo_ops.select_file = edo_select_file;
+	edo_ops.finish = edo_finish;
 	edo_ops.set_security_env = edo_set_security_env;
-	edo_ops.compute_signature = edo_compute_signature;
+	edo_ops.pin_cmd = edo_pin_cmd;
 	edo_ops.logout = edo_logout;
 
 	return &edo_drv;

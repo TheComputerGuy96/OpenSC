@@ -460,6 +460,14 @@ iso7816_process_fci(struct sc_card *card, struct sc_file *file,
 						size <<= 8;
 						size |= p[i];
 					}
+
+					/* XXX: Hack to work around broken EF.DIR FCP on Lithuanian MaskTech cards */
+					if (length == 4 && size == 0)
+					{
+						sc_log(ctx, "Using file size hack");
+						size = MAX_FILE_SIZE;
+					}
+
 					if (size > MAX_FILE_SIZE) {
 						file->size = MAX_FILE_SIZE;
 						sc_log(ctx, "  file size truncated, encoded length: %"SC_FORMAT_LEN_SIZE_T"u", size);
@@ -1031,6 +1039,11 @@ iso7816_set_security_env(struct sc_card *card,
 	apdu.lc = r;
 	apdu.datalen = r;
 	apdu.data = sbuf;
+
+	sc_log(card->ctx, "security_env data:");
+	for (int i = 0; i < r; i++)
+		sc_log(card->ctx, "Byte %d/%d: %02X", i, r - 1, sbuf[i]);
+
 	if (se_num > 0) {
 		r = sc_lock(card);
 		LOG_TEST_RET(card->ctx, r, "sc_lock() failed");

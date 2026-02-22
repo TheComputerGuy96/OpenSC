@@ -202,14 +202,18 @@ int sc_pin_cmd(sc_card_t *card, struct sc_pin_cmd_data *data,
 	}
 	LOG_FUNC_CALLED(card->ctx);
 
+	sc_log(card->ctx, "cmd %d", data->cmd);
+
 	debug = card->ctx->debug;
 	if (data->cmd != SC_PIN_CMD_GET_INFO
 			&& card->ctx->debug < SC_LOG_DEBUG_PIN) {
-		card->ctx->debug = 0;
+		//card->ctx->debug = 0;
 	}
 
 	if (card->ops->pin_cmd) {
 		r = card->ops->pin_cmd(card, data, tries_left);
+
+		sc_log(card->ctx, "card ops pin_cmd ret %d", r);
 	} else if (!(data->flags & SC_PIN_CMD_USE_PINPAD)) {
 		/* Card driver doesn't support new style pin_cmd, fall
 		 * back to old interface */
@@ -247,7 +251,6 @@ int sc_pin_cmd(sc_card_t *card, struct sc_pin_cmd_data *data,
 					(size_t) data->pin2.len);
 			break;
 		}
-		if (r == SC_ERROR_NOT_SUPPORTED)
 			sc_log(card->ctx,  "unsupported PIN operation (%d)",
 					data->cmd);
 	} else {
